@@ -13,23 +13,24 @@ NodeShield is a CLI tool (`nodeshield`) that takes a normal Node.js project and 
 The pipeline composes five layers, each making reverse engineering more expensive:
 
 ```
-┌────────────────────────────────────────────────────────────────┐
-│  Source code  ─►  Bundle   ─►  Obfuscate  ─►  V8 Bytecode      │
-│                    (esbuild)    (jso)          (bytenode)      │
-│                                                  │             │
-│                                                  ▼             │
-│                                          ┌──────────────┐      │
-│                                          │  SEA blob    │      │
-│                                          │  + postject  │      │
-│                                          └──────┬───────┘      │
-│                                                 │              │
-│                                                 ▼              │
-│                                       ┌─────────────────────┐  │
-│                                       │ Single native exec  │  │
-│                                       │ (license-gated      │  │
-│                                       │  by C++ addon)      │  │
-│                                       └─────────────────────┘  │
-└────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────┐
+│  Source code  ─►  esbuild  ─►  javascript-  ─►  V8 bytecode        │
+│                   bundle       obfuscator       (bytenode)         │
+│                                                     │              │
+│                                                     ▼              │
+│                                            ┌────────────────┐      │
+│                                            │  SEA blob      │      │
+│                                            │  + postject    │      │
+│                                            └───────┬────────┘      │
+│                                                    │               │
+│                                                    ▼               │
+│                                         ┌────────────────────────┐ │
+│                                         │  Single native exec    │ │
+│                                         │  (license-gated by     │ │
+│                                         │   embedded Ed25519     │ │
+│                                         │   WASM validator)      │ │
+│                                         └────────────────────────┘ │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
 ---
@@ -59,15 +60,33 @@ Think of NodeShield as **raising the cost of reverse engineering by 1–2 orders
 npm install
 npm run build:cli
 
-# 2. (Phase 4+) Generate a dev keypair — DO NOT COMMIT keys/private.pem
+# 2. Generate a one-time Ed25519 keypair on your build host.
+#    keys/private.pem is gitignored — DO NOT COMMIT IT.
 node packages/cli/dist/index.js license init
 
-# 3. Protect a Node.js project (Phase 1 form)
-node packages/cli/dist/index.js build packages/sample-app --out ./out
+# 3. Issue a customer license signed with that private key.
+node packages/cli/dist/index.js license generate \
+  --customer "ACME Corp" \
+  --expires 2027-12-31 \
+  --features feature_all \
+  --out /tmp/acme.lic
 
-# 4. Run the protected build
-cd ./out && npm install && node index.js
+# 4. Protect the sample app into a single native executable.
+node packages/cli/dist/index.js package packages/sample-app \
+  --out /tmp/release \
+  --name acme-app \
+  --target host
+
+# 5. The customer receives just two files: the executable and a README.txt.
+#    The license is shipped out-of-band on a separate channel.
+ls /tmp/release/                              # acme-app[.exe] + README.txt
+
+# 6. Customer runs the executable, pointing it at their license.
+LICENSE=/tmp/acme.lic /tmp/release/acme-app   # serves on http://127.0.0.1:3000
 ```
+
+To see the full pipeline (init → generate → package → run → leak-check →
+tamper-reject) in one shot, run `bash scripts/test-e2e.sh`.
 
 ---
 
@@ -75,7 +94,9 @@ cd ./out && npm install && node index.js
 
 ### `nodeshield build <project-dir> [--out <dir>] [--obfuscation=off|low|high] [--entry <file>]`
 
-Runs the bundle → (obfuscate, Phase 2+) → bytecode pipeline. Produces `<out>/index.js` (tiny launcher), `<out>/app.jsc` (bytecode), and `<out>/package.json` with `bytenode` as the only runtime dep.
+Runs the bundle → obfuscate → bytecode pipeline. Produces `<out>/index.js` (a 57-byte launcher that does `require('bytenode'); require('./app.jsc')`), `<out>/app.jsc` (the V8 bytecode), and `<out>/package.json` with `bytenode` as the only runtime dep. Use this when you want a node-runnable directory rather than a fully-packaged executable.
+
+`--obfuscation` defaults to `high`. The `low` preset skips control-flow flattening and dead-code injection for faster builds; `off` is a pass-through.
 
 ### `nodeshield package <project-dir> [--out <dir>] [--name <appname>] [--target <platform-arch>] [--obfuscation <level>] [--sign]`
 
@@ -84,13 +105,23 @@ Wraps a built project into a single native executable via Node SEA.
 - `--target` defaults to `host` (current platform). Other valid targets: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`, `win32-arm64`. Cross-target builds download the matching upstream Node release into `.nodeshield-cache/node/<version>-<target>/` and reuse it on subsequent runs. The target's Node version always matches the host's, because the SEA blob is V8-version-specific.
 - `--sign` runs the matching script under `scripts/` (`sign-macos.sh` / `sign-windows.sh` / `sign-linux.sh`). Each script checks the relevant env vars (`NODESHIELD_MACOS_IDENTITY`, `NODESHIELD_WIN_CERT`/`NODESHIELD_WIN_PASS`, or `NODESHIELD_GPG_KEY`) and either signs the binary or prints `SKIP: no signing cert configured` and exits 0, so the build still succeeds in dev environments without real certificates.
 
-### `nodeshield license init`
+### `nodeshield license init [--keys-dir <dir>]`
 
-*(Phase 4+)* Generates an Ed25519 keypair under `keys/`. Private key MUST stay on your build server.
+Generates an Ed25519 keypair under `keys/` (`private.pem` mode 0600, `public.pem` plain text). Refuses to clobber an existing keypair — delete by hand if you really want to rotate. The same call writes the public-key embed file at `packages/native-license/include/public_key.js`; every subsequent `build` / `package` refreshes that embed from `keys/public.pem`.
 
-### `nodeshield license generate --customer <name> --expires <YYYY-MM-DD> --features <a,b,c> --out <file>`
+The private key MUST stay on your build host (preferably an HSM or offline build server in production).
 
-*(Phase 4+)* Issues a signed license file.
+### `nodeshield license generate --customer <name> --expires <YYYY-MM-DD> --features <a,b,c> --out <file> [--private-key <pem>]`
+
+Signs a license payload `{ customer, expires, features, issued }` with the private key and writes a JSON file `{ payload, signature }` to `--out`. The signature is a detached Ed25519 over a canonical JSON serialisation of the payload (keys sorted at every depth, compact form), so the verifier inside the binary always reconstructs identical bytes to sign over.
+
+### `nodeshield license verify --license <file> [--public-key <pem>]`
+
+JS-side verification, useful for testing. Produces the same go/no-go decision the WASM validator inside a packaged executable produces. Exits 1 with a diagnostic code (`NOT_FOUND`, `INVALID_JSON`, `INVALID_SHAPE`, `INVALID_SIGNATURE`, `EXPIRED`) on failure.
+
+### `nodeshield license embed [--public-key <pem>]`
+
+Manually regenerates `packages/native-license/include/public_key.js` from a PEM. Normally not needed — `build` and `package` run this automatically when `keys/public.pem` exists.
 
 ---
 
@@ -106,17 +137,75 @@ Wraps a built project into a single native executable via Node SEA.
 
 ---
 
+## Running the tests
+
+```bash
+# Vitest unit tests for the pipeline modules (bundle, obfuscate, bytecode,
+# launcher). Currently 10/10 green.
+npm --workspace=@nodeshield/cli run test
+
+# Per-phase acceptance — each script can be run independently.
+bash scripts/test-phase1.sh    # bundle + bytecode pipeline
+bash scripts/test-phase2.sh    # obfuscation: 0 user-source leaks in app.jsc
+bash scripts/test-phase3.sh    # SEA exe: 89 MB, starts in <1 s
+bash scripts/test-phase4.sh    # license-gated startup (valid/missing/tamper/expired)
+bash scripts/test-phase5.sh    # host + cross-target linux-arm64 + sign hooks
+
+# Full end-to-end demo — 9 steps from key generation through tamper rejection.
+bash scripts/test-e2e.sh
+```
+
+On Windows use Git Bash or WSL to run these. Each script timeouts every long
+operation; none of them can hang the terminal indefinitely.
+
+---
+
 ## Repository layout
 
 ```
 nodeshield/
 ├── packages/
-│   ├── cli/             # the nodeshield tool (TypeScript)
-│   ├── native-license/  # C++ Ed25519 license validator (Phase 4+)
-│   └── sample-app/      # Express app used as the test target
-├── scripts/             # phase acceptance scripts (bash)
-└── keys/                # gitignored; created by `nodeshield license init`
+│   ├── cli/                       # nodeshield tool (TypeScript, strict)
+│   │   ├── src/
+│   │   │   ├── commands/          # build, package, license
+│   │   │   ├── pipeline/          # bundle, obfuscate, bytecode, sea,
+│   │   │   │                      # platforms, downloader, launcher
+│   │   │   ├── license/           # keys, canonical-JSON, sign, verify, embed
+│   │   │   └── utils/             # logger, paths, run
+│   │   └── tests/                 # vitest unit tests for the pipeline
+│   ├── native-license/            # Ed25519 license validator
+│   │   ├── index.js               # WASM-backed validateLicense()
+│   │   └── include/public_key.js  # gitignored; regenerated on every build
+│   └── sample-app/                # Express app used as the test target
+│       └── src/{routes,services}/ # /health, /users, /greet/:name
+├── scripts/
+│   ├── test-phase{1,2,3,4,5}.sh   # per-phase acceptance
+│   ├── test-e2e.sh                # full end-to-end demo
+│   └── sign-{macos,windows,linux}.sh  # signing hooks
+├── keys/                          # gitignored, created by `license init`
+└── .nodeshield-cache/             # gitignored; per-target node binaries +
+                                   # intermediate bundle/obf artefacts
 ```
+
+---
+
+## Build prerequisites
+
+You need these on the **build host** (the machine where you produce releases):
+
+- **Node.js 20+** (this repo is exercised on 22.15.0). The host's Node version is also the runtime for the cross-target binaries, because the SEA blob is V8-version-specific.
+- **npm 10+** for workspaces.
+- **bash** — the acceptance and demo scripts are bash. On Windows use **Git Bash** or **WSL**; the CLI itself works in any shell.
+- **System `tar`** — used to extract downloaded cross-target Node binaries. Present out of the box on macOS, Linux, and Windows 10+.
+- **Network access to `nodejs.org/dist`** (one-time, per `--target`). Cached afterwards in `.nodeshield-cache/node/`.
+- **Real signing certificates** — only required if you pass `--sign`. Without them the hooks print `SKIP` and the build still succeeds.
+
+Notably *not* required (thanks to the WASM-based license validator):
+
+- ❌ Visual Studio Build Tools / MSVC / cmake — would only be needed if validation were a native C++ addon. NodeShield uses libsodium-wrappers (precompiled WASM) instead.
+- ❌ Per-target prebuilds — one source tree builds for every target.
+
+Customers run the executable directly. They do not need Node, npm, build tools, or even Internet access. The only requirement on the customer side is that their OS+CPU matches one of the targets you packaged.
 
 ---
 
@@ -140,11 +229,12 @@ nodeshield/
 
 ## Security recommendations
 
-- Keep `keys/private.pem` offline (preferably on an HSM or air-gapped build host).
-- Rotate the keypair per major release. Embedding a new public key into the native addon invalidates all prior licenses, which is a feature, not a bug.
-- Never embed customer-identifying data into the public-key header. Licenses are per-customer; the binary is not.
-- Ship license files out-of-band from binaries (e.g., over a separate channel or signed email).
-- Treat the binary itself as confidential, even though it is hardened. Distribute over authenticated channels.
+- **Keep `keys/private.pem` offline.** Preferably on an HSM, YubiKey, or air-gapped build host. The repo's `.gitignore` covers `keys/` but that only protects against accidental commits — losing the file or having it copied off the build host invalidates every license the public key will ever validate.
+- **Rotate the keypair per major release.** Embedding a new public key into the binary invalidates every prior license, which is a feature — it lets you cleanly cut over customers when shipping a new major version, and it limits blast radius if the private key is ever suspected of being compromised.
+- **Never embed customer-identifying data into the binary itself.** Licenses are per-customer; the binary is not. Phase 4's design — customer name flows through the runtime license file, never through the build — keeps `strings <exe> | grep "ACME Corp"` clean.
+- **Ship license files out-of-band from binaries.** Email the license over a separate channel, or send through a customer portal. Bundling a license with the binary destroys the per-customer revocation property.
+- **Treat the binary itself as confidential**, even though it is hardened. Distribute over authenticated channels with at-rest encryption. NodeShield raises the cost of reverse engineering by 1–2 orders of magnitude; it does not make the binary safe to post on a public CDN.
+- **Watch the auto-generated `packages/native-license/include/public_key.js`.** It is gitignored on purpose — it changes every time `license init` runs and committing it would just create merge conflicts. The file contains only the *public* key (hex-encoded) so even a leaked copy is harmless, but freshness matters: an old embed paired with a new private key produces signatures the binary rejects.
 
 ---
 
