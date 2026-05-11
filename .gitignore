@@ -1,0 +1,48 @@
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+.yarn-integrity
+
+# Build outputs
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# NodeShield caches and outputs
+.nodeshield-cache/
+packages/cli/dist/
+packages/native-license/build/
+packages/native-license/prebuilds/
+packages/native-license/include/public_key.h
+
+# Keys (NEVER commit private keys)
+keys/
+*.pem
+*.key
+
+# Test/temporary outputs
+/tmp/
+coverage/
+.vitest-cache/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Source maps (we deliberately do not ship these)
+*.map
+
+# Sample app generated
+packages/sample-app/dist/
+
+# Logs
+*.log
+logs/

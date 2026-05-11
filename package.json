@@ -1,0 +1,24 @@
+{
+  "name": "nodeshield-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Node.js on-premises code protection pipeline",
+  "workspaces": [
+    "packages/cli",
+    "packages/native-license",
+    "packages/sample-app"
+  ],
+  "scripts": {
+    "build:cli": "npm run build --workspace=@nodeshield/cli",
+    "test:cli": "npm run test --workspace=@nodeshield/cli",
+    "test:phase1": "bash scripts/test-phase1.sh",
+    "test:phase2": "bash scripts/test-phase2.sh",
+    "test:phase3": "bash scripts/test-phase3.sh",
+    "test:phase4": "bash scripts/test-phase4.sh",
+    "test:phase5": "bash scripts/test-phase5.sh",
+    "test:e2e": "bash scripts/test-e2e.sh"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
