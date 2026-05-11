@@ -7,6 +7,7 @@ import { bundle } from '../pipeline/bundle';
 import { obfuscate, ObfuscationLevel } from '../pipeline/obfuscate';
 import { compileBytecode } from '../pipeline/bytecode';
 import { writeLauncher } from '../pipeline/launcher';
+import { embedPublicKey } from '../license/embed';
 
 export interface BuildOptions {
   out?: string;
@@ -79,6 +80,15 @@ export async function runBuild(
   logger.info(`entry:       ${entryAbs}`);
   logger.info(`out:         ${outDir}`);
   logger.info(`obfuscation: ${level}`);
+
+  // Step 0: refresh the embedded public key from keys/public.pem if present.
+  // Skipped silently when keys haven't been initialized yet (Phase 1-3 use
+  // cases that don't exercise licensing).
+  const repoRoot = path.resolve(__dirname, '..', '..', '..', '..');
+  const pubPem = path.join(repoRoot, 'keys', 'public.pem');
+  if (fs.existsSync(pubPem)) {
+    await embedPublicKey(repoRoot, pubPem);
+  }
 
   // Step 1: bundle
   const bundlePath = path.join(cacheDir, 'bundle.js');

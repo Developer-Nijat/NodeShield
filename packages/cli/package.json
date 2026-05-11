@@ -21,9 +21,11 @@
     "commander": "^12.1.0",
     "esbuild": "^0.23.1",
     "javascript-obfuscator": "^4.1.1",
+    "libsodium-wrappers": "^0.7.13",
     "postject": "^1.0.0-alpha.6"
   },
   "devDependencies": {
+    "@types/libsodium-wrappers": "^0.7.14",
     "@types/node": "^20.14.0",
     "rimraf": "^5.0.7",
     "typescript": "^5.5.4",

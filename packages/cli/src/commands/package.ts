@@ -56,9 +56,13 @@ Environment variables you can set:
     PORT   The TCP port to listen on (default 3000)
     HOST   The bind address       (default 127.0.0.1)
 
-A signed license file is required from Phase 4 onwards. Place it next to the
-executable as ./license.json or point LICENSE=/path/to/license.json before
-starting the process.
+A signed license file is required to start. Place it next to the executable
+as ./license.json, or point LICENSE=/path/to/license.json before starting:
+
+    LICENSE=./acme.lic ./${exeName}
+
+If the license is missing, tampered with, or expired, the process logs a
+diagnostic to stderr and exits 1 without binding to a port.
 `;
 
 export async function runPackage(

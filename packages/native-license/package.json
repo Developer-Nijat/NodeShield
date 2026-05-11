@@ -2,6 +2,9 @@
   "name": "@nodeshield/native-license",
   "version": "0.1.0",
   "private": true,
-  "description": "Native C++ Ed25519 license validator (Phase 4+)",
-  "main": "index.js"
+  "description": "Ed25519 license validator (WASM-based via libsodium)",
+  "main": "index.js",
+  "dependencies": {
+    "libsodium-wrappers": "^0.7.13"
+  }
 }
