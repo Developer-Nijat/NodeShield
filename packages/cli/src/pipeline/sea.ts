@@ -107,6 +107,13 @@ export async function packageSea(opts: SeaPackageOptions): Promise<SeaPackageRes
   // 2. Bundle the stub. Bytenode gets inlined; Node built-ins stay external.
   const stubBundlePath = path.join(opts.cacheDir, 'sea-stub.bundled.js');
   logger.info('bundling SEA stub (with bytenode)');
+  // The cacheDir lives in the customer project, where bytenode is not
+  // installed. Anchor esbuild's module resolution at the CLI's own
+  // node_modules so bytenode (a NodeShield dependency) can be inlined.
+  const bytenodePkg = require.resolve('bytenode/package.json');
+  // dirname(.../node_modules/bytenode/package.json) -> .../node_modules/bytenode
+  // up one level -> .../node_modules (esbuild's nodePaths entry)
+  const cliNodeModules = path.resolve(path.dirname(bytenodePkg), '..');
   const bundleResult = await esbuild.build({
     entryPoints: [stubSrcPath],
     bundle: true,
@@ -117,6 +124,7 @@ export async function packageSea(opts: SeaPackageOptions): Promise<SeaPackageRes
     sourcemap: false,
     legalComments: 'none',
     outfile: stubBundlePath,
+    nodePaths: [cliNodeModules],
     // Built-ins are external (Node provides them); we do not list bytenode
     // here so esbuild bundles its source into the stub. `electron` is a
     // conditional require inside bytenode that we never hit at runtime — mark

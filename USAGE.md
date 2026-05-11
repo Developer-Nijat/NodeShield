@@ -1,206 +1,752 @@
-NodeShield Usage Guide — Deploying Your Existing Node.js App
+# NodeShield usage guide
 
-  You currently deploy a Node.js project to a Linux server and run via PM2. Here's how to switch that to a
-  NodeShield-protected single executable.
+This guide walks through using NodeShield to protect and deploy a real Node.js application. It assumes you have already read the [README](README.md) for the conceptual overview.
 
-  ---
-  One-time setup (on your build machine)
+If you currently deploy a Node.js app via `git pull && npm ci && pm2 start server.js`, by the end of this guide you will have a single binary that ships to the customer with no source code, no `node_modules/`, no Node.js install — and rejects startup if the license is missing, tampered with, or expired.
 
-  # Clone/install NodeShield
-  cd D:\Projects\TEST\NodeJS\NodeShield_Project
-  npm install
-  npm run build:cli
+---
 
-  # Generate your signing keypair (do this ONCE per major release).
-  # keys/private.pem is gitignored — keep it offline, NEVER commit it.
-  node packages/cli/dist/index.js license init
+## Table of contents
 
-  You now have:
-  - keys/private.pem — your secret. Treat it like a TLS private key.
-  - keys/public.pem — embedded into every binary you produce.
+- [The mental model](#the-mental-model)
+- [Preparing an existing project](#preparing-an-existing-project)
+- [Wiring the license gate](#wiring-the-license-gate)
+- [Issuing licenses](#issuing-licenses)
+- [Building the binary](#building-the-binary)
+- [Deployment recipes](#deployment-recipes)
+  - [PM2](#deployment-pm2)
+  - [systemd](#deployment-systemd)
+  - [Docker](#deployment-docker)
+  - [nginx in front](#deployment-nginx)
+- [License rotation and renewal](#license-rotation-and-renewal)
+- [Multi-environment workflow](#multi-environment-workflow)
+- [Multi-customer fleet management](#multi-customer-fleet-management)
+- [Shipping updates](#shipping-updates)
+- [Things that don't work](#things-that-dont-work)
+- [Projects with native dependencies](#projects-with-native-dependencies)
+- [Troubleshooting](#troubleshooting)
+- [FAQ](#faq)
 
-  ---
-  Step 1: Prepare your project
+---
 
-  NodeShield expects a normal Node.js project with a package.json. Most projects work out of the box, but check these:
+## The mental model
 
-  1a. Make sure your entry point is set
+Internalize this split — it is the single most important thing in this guide:
 
-  // your-app/package.json
-  {
-    "name": "your-app",
-    "main": "src/server.js",   // ← entry point
-    "dependencies": { ... }
+| Stays at HQ (NEVER ship)            | Ships to customer                       |
+| ----------------------------------- | --------------------------------------- |
+| `keys/private.pem` (license signer) | The compiled executable                 |
+| Your source code                    | `license.json` (per-customer)           |
+| `package.json` / `node_modules/`    | A short README and runbook              |
+| `.nodeshield-cache/`                | `ecosystem.config.js` or systemd unit   |
+| `dist-release/` for other customers |                                         |
+
+**One binary, many licenses.** The same executable goes to every customer. What differs per customer is the `license.json`, issued and signed separately. This is what makes the license model useful: when a customer's contract ends, their license expires and the binary stops working on their server — but you did not ship a different binary, so there is no per-customer build burden.
+
+**Public key in the binary, private key on your build host.** The binary verifies signatures against an embedded public key. Only your build host can sign new licenses. If a customer's license leaks, the worst case is that they get a working binary for their tenancy until that license expires; they cannot forge new licenses or extend their own.
+
+---
+
+## Preparing an existing project
+
+Two things have to happen in your project tree before you can package it:
+
+1. The `@nodeshield/native-license` package must be installed (it contains the WASM verifier and is what your code calls to validate the license).
+2. Your entry script must call `validateLicense()` before doing anything else.
+
+### 1. Install the verifier package
+
+If your project lives next to the NodeShield repo, the easiest path is a `file:` dependency:
+
+```jsonc
+// your-app/package.json
+{
+  "main": "server.js",
+  "dependencies": {
+    "@nodeshield/native-license": "file:../NodeShield_Project/packages/native-license",
+    "express": "^4.21.1"
   }
-  Override with --entry <file> if main isn't right.
+}
+```
 
-  1b. Wire in the license check at startup
+Then `npm install`. For a real production setup you would publish `@nodeshield/native-license` to a private registry (Verdaccio, GitHub Packages, npm Enterprise) instead of using a `file:` dep, but the API is identical either way.
 
-  Add @nodeshield/native-license as a dependency, then gate startup on it:
+Two things to check after `npm install`:
 
-  // your-app/src/server.js
-  const { validateLicense } = require('@nodeshield/native-license');
-  const path = require('path');
+```bash
+ls node_modules/@nodeshield/native-license/index.js
+ls node_modules/@nodeshield/native-license/include/public_key.js
+```
 
-  async function bootstrap() {
-    const licensePath = process.env.LICENSE
-      ? path.resolve(process.env.LICENSE)
-      : path.resolve(process.cwd(), 'license.json');
+The `include/public_key.js` file is what makes a license valid — it contains the hex-encoded public key embedded at build time. It is regenerated by `nodeshield license init` and on every `nodeshield package` from `keys/public.pem`.
 
-    try {
-      const lic = await validateLicense(licensePath);
-      console.error(`[your-app] license OK (expires ${lic.expires})`);
-    } catch (err) {
-      console.error(`[your-app] license invalid: ${err.code}: ${err.message}`);
-      process.exit(1);
-    }
+### 2. Make sure `package.json` has `main`
 
-    // ... your existing app startup goes here
-    const app = require('./app');
-    app.listen(process.env.PORT || 3000);
+NodeShield uses `package.json`'s `main` field to find your entry script. If your project is missing `main`, either add it or pass `--entry server.js` on the command line. Adding `main` is cleaner because it also normalizes `npm start` and `node .`.
+
+---
+
+## Wiring the license gate
+
+Your existing entry might look something like this:
+
+```js
+const express = require("express");
+const app = express();
+app.get("/", (req, res) => res.json("ok"));
+app.listen(3000);
+```
+
+Replace it with this pattern, which validates the license **before** starting the server:
+
+```js
+"use strict";
+
+const path = require("node:path");
+const express = require("express");
+const { validateLicense, LicenseError } = require("@nodeshield/native-license");
+
+const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || "0.0.0.0";
+
+async function bootstrap() {
+  // License path: env var first (production), then ./license.json (dev).
+  const licensePath = process.env.LICENSE
+    ? path.resolve(process.env.LICENSE)
+    : path.resolve(process.cwd(), "license.json");
+
+  try {
+    const lic = await validateLicense(licensePath);
+    process.stderr.write(
+      "[your-app] license accepted (expires " + lic.expires + ")\n",
+    );
+  } catch (err) {
+    const reason =
+      err instanceof LicenseError
+        ? err.code + ": " + err.message
+        : (err && err.message) || String(err);
+    process.stderr.write("[your-app] license check failed: " + reason + "\n");
+    process.exit(1);
   }
 
-  bootstrap();
+  const app = express();
+  app.get("/", (req, res) => res.json("ok"));
+  app.listen(PORT, HOST, () => {
+    console.log("listening on " + HOST + ":" + PORT);
+  });
+}
 
-  Add the dep:
-  cd your-app
-  npm install /path/to/NodeShield_Project/packages/native-license
+bootstrap().catch((err) => {
+  process.stderr.write("[your-app] fatal: " + (err && err.message) + "\n");
+  process.exit(1);
+});
+```
 
-  1c. Things NodeShield can't bundle
+Three things to know about this pattern:
 
-  - Native .node addons (sqlite3, sharp, bcrypt with native, etc.) — these need to ship next to the exe and be loaded at
-   runtime. esbuild marks them external.
-  - Dynamic require(variable) — paths computed at runtime can't be statically bundled. Refactor to static requires or
-  accept that those modules need to be present alongside the exe.
-  - Worker threads / child processes that spawn other JS files — same problem; refactor to inline workers if possible.
-  - __dirname / __filename reliant on source layout — after bundling these point inside the exe, not the original
-  layout. Use process.cwd() for user-data paths.
+- **License check is `await`ed before `app.listen`.** A failed license must prevent the port from opening — never report "healthy" and then fail later.
+- **The license path can be overridden via `LICENSE` env var.** In production you point this at `/opt/your-app/license.json`; in development you can keep `license.json` next to the binary or in `cwd`.
+- **`process.exit(1)` on failure.** This produces a non-zero exit code so PM2 / systemd / Kubernetes / your CI all correctly see the startup as failed and surface the error.
 
-  If the project is reasonably modern Express/Fastify with require('./something') style imports, none of this hurts.
+### What `validateLicense()` checks
 
-  ---
-  Step 2: Issue a customer license
+| Check                                     | Failure code           |
+| ----------------------------------------- | ---------------------- |
+| File exists                               | `NOT_FOUND`            |
+| Parses as JSON                            | `INVALID_JSON`         |
+| Has `{ payload, signature }` shape        | `INVALID_SHAPE`        |
+| Signature verifies against embedded key   | `INVALID_SIGNATURE`    |
+| `expires` is in the future (5-min skew)   | `EXPIRED`              |
 
-  node packages/cli/dist/index.js license generate \
-    --customer "ACME Corp" \
-    --expires 2027-12-31 \
-    --features feature_a,feature_b \
-    --out ./customers/acme.lic
+All five produce the same outcome: rejection. The diagnostic code is purely informational and ends up in your stderr log for support.
 
-  You can issue as many licenses as you want from the same keypair. Each one is ~300 bytes of JSON. Ship via email,
-  customer portal, however you normally distribute config files.
+### TypeScript projects
 
-  ---
-  Step 3: Build the protected executable
+The pattern is the same; just use ES module syntax:
 
-  You're deploying to Linux, so target linux-x64 (or linux-arm64 for ARM servers):
+```ts
+import path from "node:path";
+import express from "express";
+import { validateLicense, LicenseError } from "@nodeshield/native-license";
 
+async function bootstrap() {
+  // ... same as above
+}
+
+bootstrap().catch((err) => {
+  process.stderr.write(`[your-app] fatal: ${err?.message}\n`);
+  process.exit(1);
+});
+```
+
+Make sure your `tsconfig.json` emits CommonJS (or that you build to CJS before running `nodeshield package`). NodeShield bundles to CJS internally — ESM-only output is currently not supported.
+
+### NestJS / Fastify / Koa / other frameworks
+
+The framework is irrelevant — only the bootstrap shape matters. Run `validateLicense()` at the very top of your `main.ts` (or equivalent) before instantiating your application factory. Example for NestJS:
+
+```ts
+import { NestFactory } from "@nestjs/core";
+import { AppModule } from "./app.module";
+import { validateLicense } from "@nodeshield/native-license";
+
+async function bootstrap() {
+  await validateLicense(process.env.LICENSE || "./license.json");
+  const app = await NestFactory.create(AppModule);
+  await app.listen(3000);
+}
+bootstrap();
+```
+
+---
+
+## Issuing licenses
+
+A license is a JSON file with two top-level keys:
+
+```json
+{
+  "payload": {
+    "customer": "ACME Corp",
+    "expires": "2027-12-31",
+    "features": ["feature_all"],
+    "issued": "2026-05-11T12:00:00.000Z"
+  },
+  "signature": "base64-encoded-ed25519-signature"
+}
+```
+
+You issue one with:
+
+```bash
+node packages/cli/dist/index.js license generate \
+  --customer "ACME Corp" \
+  --expires 2027-12-31 \
+  --features feature_all \
+  --out ./licenses/acme.lic
+```
+
+Conventions worth adopting:
+
+- **Customer name is canonical.** Use the legal entity name, not a nickname. The signature commits to the exact string, so `"ACME Corp"` and `"Acme Corp."` are different licenses.
+- **Expiry is a hard wall.** Pick `expires` deliberately. NodeShield enforces it strictly; there is no grace period beyond a 5-minute clock-skew tolerance.
+- **Features is a string array.** Use it to gate optional functionality at runtime (`lic.features.includes("advanced_export")`). It is read but not interpreted by the verifier itself.
+
+Store issued licenses in a versioned ledger somewhere (a private git repo, a database, a spreadsheet — whatever fits your operations). When a customer reports their license is missing, you re-issue from the ledger; you should never have to remember what you signed.
+
+---
+
+## Building the binary
+
+For the host platform:
+
+```bash
+node packages/cli/dist/index.js package /path/to/your-app \
+  --out /path/to/your-app/dist-release \
+  --name your-app \
+  --target host
+```
+
+For a Linux server (the most common case):
+
+```bash
+node packages/cli/dist/index.js package /path/to/your-app \
+  --out /path/to/your-app/dist-release-linux \
+  --name your-app \
+  --target linux-x64
+```
+
+You can build for every target you support in one go:
+
+```bash
+for t in linux-x64 linux-arm64 darwin-arm64 win32-x64; do
   node packages/cli/dist/index.js package /path/to/your-app \
-    --out ./release \
+    --out /path/to/your-app/dist-$t \
     --name your-app \
-    --target linux-x64 \
-    --obfuscation high
+    --target $t
+done
+```
 
-  First run downloads Node linux-x64 (~50 MB) into .nodeshield-cache/; subsequent runs reuse it.
+The first cross-target build downloads the matching Node release (~50 MB). Subsequent builds for the same target reuse the cached binary.
 
-  Output:
-  ./release/
-  ├── your-app          # ~90-150 MB single executable
-  └── README.txt        # customer-facing run instructions
+### Output layout
 
-  That's the whole shipping artifact. No node_modules, no source files, no source maps.
+```
+dist-release-linux/
+├── your-app           ← the binary (~100-150 MB ELF)
+└── README.txt         ← customer-facing instructions
+```
 
-  With code signing (optional)
+Two files. That is what ships.
 
-  # Set the env vars first, then add --sign:
-  export NODESHIELD_GPG_KEY="dev@yourcompany.com"
-  node packages/cli/dist/index.js package /path/to/your-app \
-    --out ./release --name your-app --target linux-x64 --sign
-  # Produces ./release/your-app + ./release/your-app.sig (GPG detached)
+---
 
-  ---
-  Step 4: Deploy to the Linux server
+## Deployment recipes
 
-  Replace your current deploy (which copies source + runs npm install) with two files via scp:
+### <a name="deployment-pm2"></a>PM2
 
-  # From your build machine
-  scp release/your-app          user@server:/opt/your-app/your-app
-  scp customers/acme.lic        user@server:/opt/your-app/license.json
-  ssh user@server "chmod +x /opt/your-app/your-app"
+Create `ecosystem.config.js` next to the binary:
 
-  ---
-  Step 5: Run under PM2
-
-  Your PM2 ecosystem file becomes much simpler — no npm, no node, no cwd gymnastics:
-
-  // /opt/your-app/ecosystem.config.js
-  module.exports = {
-    apps: [{
-      name: 'your-app',
-      script: '/opt/your-app/your-app',     // the executable
-      interpreter: 'none',                  // critical — don't run it through node
-      cwd: '/opt/your-app',
+```js
+module.exports = {
+  apps: [
+    {
+      name: "your-app",
+      script: "/opt/your-app/your-app",
+      interpreter: "none",
+      cwd: "/opt/your-app",
       env: {
         PORT: 3000,
-        HOST: '0.0.0.0',
-        LICENSE: '/opt/your-app/license.json',
-        NODE_ENV: 'production',
-        // ... any other env your app needs
+        HOST: "0.0.0.0",
+        LICENSE: "/opt/your-app/license.json",
+        NODE_ENV: "production",
       },
       instances: 1,
       autorestart: true,
-      max_memory_restart: '1G',
-      error_file: '/var/log/your-app/err.log',
-      out_file: '/var/log/your-app/out.log',
+      max_restarts: 10,
+      max_memory_restart: "512M",
+      out_file: "/var/log/your-app/out.log",
+      error_file: "/var/log/your-app/err.log",
       time: true,
-    }]
-  };
+    },
+  ],
+};
+```
 
-  Start it:
-  pm2 start /opt/your-app/ecosystem.config.js
+The single non-obvious bit is `interpreter: "none"`. **Do not skip this.** PM2's default is to run the script through `node`, which would attempt to parse your Node binary as a JavaScript file and fail. `interpreter: "none"` tells PM2 to `exec` the binary directly.
+
+Server setup:
+
+```bash
+sudo mkdir -p /opt/your-app /var/log/your-app
+sudo chown -R deploy:deploy /opt/your-app /var/log/your-app
+
+scp dist-release-linux/your-app            deploy@server:/opt/your-app/
+scp dist-release-linux/ecosystem.config.js deploy@server:/opt/your-app/
+scp licenses/acme.lic                      deploy@server:/opt/your-app/license.json
+
+ssh deploy@server '
+  chmod +x /opt/your-app/your-app
+  cd /opt/your-app
+  pm2 start ecosystem.config.js
   pm2 save
-  pm2 startup           # generates the systemd unit; run the command it prints
+  pm2 startup
+'
+```
 
-  Two things to verify the first time:
-  1. pm2 logs your-app should show license OK (expires …) followed by your normal listen log.
-  2. If you see license invalid: NOT_FOUND or INVALID_SIGNATURE, fix the path or re-issue the license — the exe won't
-  start without a valid one.
+### <a name="deployment-systemd"></a>systemd
 
-  ---
-  Day-to-day operations
+If you do not want PM2, a plain systemd unit is even simpler:
 
-  ┌──────────────────────────┬──────────────────────────────────────────────────────────────────┐
-  │           Task           │                             Command                              │
-  ├──────────────────────────┼──────────────────────────────────────────────────────────────────┤
-  │ Restart                  │ pm2 restart your-app                                             │
-  ├──────────────────────────┼──────────────────────────────────────────────────────────────────┤
-  │ Logs                     │ pm2 logs your-app                                                │
-  ├──────────────────────────┼──────────────────────────────────────────────────────────────────┤
-  │ Stop                     │ pm2 stop your-app                                                │
-  ├──────────────────────────┼──────────────────────────────────────────────────────────────────┤
-  │ Update binary            │ scp the new exe, then pm2 restart your-app                       │
-  ├──────────────────────────┼──────────────────────────────────────────────────────────────────┤
-  │ Update license (renewal) │ scp new license.json, pm2 restart your-app                       │
-  ├──────────────────────────┼──────────────────────────────────────────────────────────────────┤
-  │ Roll back                │ Keep the previous exe with a version suffix, swap with a symlink │
-  └──────────────────────────┴──────────────────────────────────────────────────────────────────┘
+```ini
+# /etc/systemd/system/your-app.service
+[Unit]
+Description=Your App (NodeShield-protected)
+After=network.target
 
-  Versioned releases:
-  # On the server, keep N old versions:
-  /opt/your-app/
-  ├── your-app -> your-app-1.4.2          # symlink
-  ├── your-app-1.4.2
-  ├── your-app-1.4.1
-  └── license.json
+[Service]
+Type=simple
+User=your-app
+Group=your-app
+WorkingDirectory=/opt/your-app
+ExecStart=/opt/your-app/your-app
+Environment=PORT=3000
+Environment=HOST=0.0.0.0
+Environment=LICENSE=/opt/your-app/license.json
+Environment=NODE_ENV=production
+Restart=on-failure
+RestartSec=5
+StandardOutput=append:/var/log/your-app/out.log
+StandardError=append:/var/log/your-app/err.log
 
-  ---
-  Production licensing flow
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/log/your-app
 
-  1. Per customer: issue one license with their name and expiry. Ship it separately from the binary.
-  2. Renewals: generate a new license file before the old one expires, send to the customer, they replace license.json
-  and PM2-restart. No new binary needed — the public key in the binary stays the same.
-  3. Rotation: when you ship a new major version with a new keypair, all old licenses become invalid. That's the
-  feature. Issue fresh licenses with the new private key.
-  4. Revocation: NodeShield as built has no online revocation. If you need to invalidate a customer mid-license, you
-  must ship them a new binary built from a rotated keypair. (Online phone-home is listed as out-of-scope in the README;
-  doable but not built.)
+[Install]
+WantedBy=multi-user.target
+```
+
+Then:
+
+```bash
+sudo useradd --system --no-create-home your-app
+sudo mkdir -p /opt/your-app /var/log/your-app
+sudo chown -R your-app:your-app /opt/your-app /var/log/your-app
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now your-app
+sudo systemctl status your-app
+journalctl -u your-app -f
+```
+
+### <a name="deployment-docker"></a>Docker
+
+Even though the binary is self-contained, some customers will want it inside a container for orchestration reasons. The image is trivially small — just the binary, the license, and a base OS:
+
+```dockerfile
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --no-create-home --shell /usr/sbin/nologin app
+
+WORKDIR /opt/your-app
+COPY your-app /opt/your-app/your-app
+RUN chmod +x /opt/your-app/your-app && chown -R app:app /opt/your-app
+
+USER app
+EXPOSE 3000
+
+ENV PORT=3000 \
+    HOST=0.0.0.0 \
+    LICENSE=/opt/your-app/license.json \
+    NODE_ENV=production
+
+ENTRYPOINT ["/opt/your-app/your-app"]
+```
+
+Build and run:
+
+```bash
+docker build -t your-app:1.0.0 -f Dockerfile .
+docker run --rm \
+  -v "$(pwd)/license.json:/opt/your-app/license.json:ro" \
+  -p 3000:3000 \
+  your-app:1.0.0
+```
+
+Mount the license read-only — the binary only reads it once at startup. Distribute the image and ship the license to the customer separately, exactly as with bare-metal deployment.
+
+### <a name="deployment-nginx"></a>nginx in front
+
+Standard reverse-proxy setup. NodeShield does not impose any constraints — it is just a Node HTTP server.
+
+```nginx
+upstream your_app {
+  server 127.0.0.1:3000;
+  keepalive 32;
+}
+
+server {
+  listen 443 ssl http2;
+  server_name your-app.customer.example.com;
+
+  ssl_certificate     /etc/ssl/certs/customer.crt;
+  ssl_certificate_key /etc/ssl/private/customer.key;
+
+  location / {
+    proxy_pass http://your_app;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection "";
+  }
+}
+```
+
+---
+
+## License rotation and renewal
+
+Three operations:
+
+### Renewal (same customer, new expiry)
+
+```bash
+node packages/cli/dist/index.js license generate \
+  --customer "ACME Corp" \
+  --expires 2028-12-31 \
+  --features feature_all \
+  --out licenses/acme-2028.lic
+
+scp licenses/acme-2028.lic deploy@server:/opt/your-app/license.json
+ssh deploy@server 'pm2 restart your-app'
+```
+
+The binary does not change. The customer just gets a new license file.
+
+### Feature change mid-contract
+
+```bash
+node packages/cli/dist/index.js license generate \
+  --customer "ACME Corp" \
+  --expires 2027-12-31 \
+  --features feature_all,advanced_export \
+  --out licenses/acme-with-export.lic
+```
+
+Restart and the new feature flag is live. Your app checks features at runtime via `lic.features`.
+
+### Revocation (customer breach, contract terminated)
+
+There is no online revocation — that is intentional, to keep the binary offline-capable. Two options:
+
+1. **Wait for expiry.** If you set short expiry windows (90 days for high-risk customers), this is fast.
+2. **Rotate the keypair and re-key the fleet.** `nodeshield license init --keys-dir keys/v2` produces a new keypair; rebuilding any binary with the new public key invalidates every license signed by the old key.
+
+Option 2 is heavy — every customer needs the new binary and a new license. Use it when a private key is suspected of being compromised or a high-trust customer breaches contract. Otherwise rely on expiry.
+
+---
+
+## Multi-environment workflow
+
+A typical multi-stage pipeline:
+
+```
+keys/
+├── dev/                    # 30-day licenses, internal use only
+│   ├── private.pem
+│   └── public.pem
+├── staging/                # 90-day licenses, your QA + customer QA
+│   ├── private.pem
+│   └── public.pem
+└── production/             # 1-2 year licenses, paying customers
+    ├── private.pem
+    └── public.pem
+```
+
+Build each environment with the matching keypair:
+
+```bash
+# Dev build
+node packages/cli/dist/index.js license init --keys-dir ./keys/dev
+
+node packages/cli/dist/index.js package /path/to/app \
+  --out ./dist-dev \
+  --name your-app \
+  --target host
+```
+
+Three different binaries, each only accepts licenses signed with its own keypair. This is your blast-radius firewall: if the dev private key is committed to a public repo by accident, only dev binaries are at risk.
+
+In CI, store each `private.pem` as an encrypted secret. Decrypt at build time, sign the appropriate licenses, never persist the decrypted key to disk.
+
+---
+
+## Multi-customer fleet management
+
+For organizations shipping to 10+ customers, the ad-hoc `scp` workflow stops scaling. A minimal fleet model:
+
+- **Per-customer directory** in your private git repo:
+  ```
+  customers/
+  ├── acme-corp/
+  │   ├── license.json
+  │   ├── README.md         # contract terms, contacts
+  │   └── deploy-notes.md   # their environment specifics
+  ├── globex/
+  │   └── license.json
+  └── initech/
+      └── license.json
+  ```
+- **A release tag for each binary version** in the NodeShield repo. The binary version + customer license is the deployable unit.
+- **A simple deploy script** that takes `--customer acme-corp --version 1.3.0` and does the `scp` + `pm2 restart`.
+
+This keeps the operations cost roughly constant per customer: one folder, one license, one entry in the deploy script.
+
+---
+
+## Shipping updates
+
+A new app version is a new binary build. Workflow:
+
+```bash
+# 1. Tag the source.
+cd your-app && git tag v1.3.0 && git push --tags
+
+# 2. Build for every supported target.
+for t in linux-x64 linux-arm64 win32-x64; do
+  node packages/cli/dist/index.js package . \
+    --out dist-1.3.0-$t \
+    --name your-app \
+    --target $t
+done
+
+# 3. Upload to your release storage (S3 / Artifactory / private registry).
+aws s3 cp dist-1.3.0-linux-x64/your-app \
+  s3://your-releases/1.3.0/your-app-linux-x64
+
+# 4. For each customer, run the deploy script.
+./deploy.sh --customer acme-corp --version 1.3.0
+```
+
+The license does not need to change for an update unless you also rotated the keypair (rare). Existing licenses keep working with the new binary.
+
+### Rollback
+
+Roll back the binary, not the license:
+
+```bash
+scp dist-1.2.5-linux-x64/your-app deploy@server:/opt/your-app/your-app
+ssh deploy@server 'pm2 restart your-app'
+```
+
+---
+
+## Things that don't work
+
+The bundle is a closed world. Anything your app reaches for at runtime that lives outside the bundle will fail.
+
+| What                                            | Why it breaks                                        | Workaround                                                                |
+| ----------------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------- |
+| `require(somePath)` at runtime                  | `somePath` is not in the bundle                      | Import statically at the top of your entry                                |
+| Dynamic `import(somePath)`                      | Same as above                                        | Same as above                                                             |
+| `require.resolve('foo')` at runtime             | No filesystem to resolve against                     | Hard-code the result, or use a static require                             |
+| Reading assets via `__dirname` or `process.cwd()`| The bundle doesn't ship those files                  | Inline assets as base64 strings, or ship them alongside the binary        |
+| `new Worker('./worker.js')`                     | `./worker.js` is not on disk                         | Use `new Worker(code, { eval: true })`, or inline the worker source       |
+| `child_process.fork('./script.js')`             | `./script.js` is not on disk                         | Use `spawn()` with the binary itself + an internal subcommand             |
+| Side-effect imports of `.env` from `cwd()`      | The bundle ran `dotenv.config()` at build time, not runtime | Read env vars directly, or ship `.env` next to the binary and `dotenv.config({ path })` it explicitly |
+| Hot reloading                                   | The bytecode is sealed                               | Don't                                                                     |
+
+### Asset bundling
+
+If your app reads, say, a JSON config or an HTML template:
+
+```js
+// BAD: works in dev, fails inside the binary
+const config = require("./config.json");
+const template = fs.readFileSync(path.join(__dirname, "templates/index.html"), "utf8");
+```
+
+Both of these break because the files are not at those paths in the SEA. Options:
+
+1. **Inline at build time.** `require("./config.json")` actually works if the bundler can resolve it — esbuild handles JSON imports natively. The `fs.readFileSync` variant does not.
+2. **Pre-stringify into your code.** Replace the `readFileSync` with a literal const containing the template body. Crude but reliable.
+3. **Ship assets alongside the binary.** Put them next to the executable and resolve from `process.execPath`'s directory rather than `__dirname`.
+
+---
+
+## Projects with native dependencies
+
+Native `.node` addons (e.g. `bcrypt`, `sqlite3`, `sharp`, `node-canvas`) are the main reason a NodeShield build will fail unexpectedly. The bundler can include the JS wrapper, but the actual `.node` file is a precompiled binary that cannot be inlined into bytecode.
+
+Three strategies, in order of preference:
+
+### 1. Use a pure-JS alternative
+
+| Native package | Pure-JS alternative                       |
+| -------------- | ----------------------------------------- |
+| `bcrypt`       | `bcryptjs`                                |
+| `sqlite3`      | `better-sqlite3` (still native, but easier to link), or use Postgres |
+| `bufferutil`   | already optional in `ws`                  |
+| `utf-8-validate` | already optional in `ws`                |
+| `argon2`       | `argon2-browser` (WASM)                   |
+
+This is by far the simplest path. The performance hit is usually negligible for CRUD workloads.
+
+### 2. Ship the `.node` files alongside the binary
+
+```
+dist-release-linux/
+├── your-app
+├── README.txt
+└── native/
+    └── better_sqlite3.node
+```
+
+Then in your code, set the native loader's path explicitly before importing:
+
+```js
+process.env.BETTER_SQLITE3_BINARY = path.join(
+  path.dirname(process.execPath),
+  "native",
+  "better_sqlite3.node",
+);
+const Database = require("better-sqlite3");
+```
+
+This works but the native bindings are not protected — anyone with the binary has the `.node` file in plain.
+
+### 3. Statically link into a custom Node binary
+
+For high-stakes protection, build a Node binary with your native dep statically linked, then point NodeShield at it. This is intrusive and out of scope for this guide.
+
+---
+
+## Troubleshooting
+
+### `package failed: Could not resolve "bytenode"`
+
+You are likely running NodeShield against a project outside the workspace, and the SEA stub bundler cannot find `bytenode`. This was fixed in `packages/cli/src/pipeline/sea.ts` by passing the CLI's own `node_modules` to esbuild via `nodePaths`. Make sure you have rebuilt the CLI (`npm run build:cli`) after pulling the fix.
+
+### `INVALID_SIGNATURE` from a license that should be valid
+
+Three causes, in order of likelihood:
+
+1. **The public key embedded in the binary doesn't match the private key that signed the license.** This happens when you run `license init` after building the binary, or sign with a different keypair. Rebuild the binary against the current `keys/public.pem`, or re-sign the license with the matching `keys/private.pem`.
+2. **The license JSON was edited by hand.** The signature commits to the exact bytes of a canonical serialization of `payload`. Any whitespace, key reordering, or value change breaks the signature. Re-issue with `license generate`.
+3. **You have multiple keypairs in different directories and got confused about which one signed what.** Use `nodeshield license verify` from the build host to confirm.
+
+### `EXPIRED` immediately after issuing
+
+Your build host's clock is off, or the customer's clock is off. The verifier allows a 5-minute skew. If you see immediate expiry, check both clocks (`date -u` on both hosts should match within a minute).
+
+### The binary starts but `curl` hangs forever
+
+Most likely the obfuscator's `selfDefending` setting was re-enabled and `bytenode` is now hanging during code execution. Confirm `selfDefending: false` in `packages/cli/src/pipeline/obfuscate.ts`. Less commonly, your app's `bootstrap()` is awaiting something that never resolves — try running the unprotected source first to rule that out.
+
+### `TypeError: Cannot set properties of undefined` at startup
+
+Almost certainly `transformObjectKeys: true` re-enabled in the obfuscator. Express's internals do not survive that transform. Keep it `false`.
+
+### Cross-target build hangs on download
+
+`nodejs.org/dist` is unreachable from your build environment. Either fix the network or set up a local mirror and patch `nodeDownloadUrl()` in `packages/cli/src/pipeline/platforms.ts`.
+
+### The binary is 150 MB — can I make it smaller?
+
+Most of that is the Node runtime itself (~80–110 MB). Your protected code is the 5–25 MB above that. You can:
+
+- Use `node --no-addons --without-intl` builds — saves ~20 MB but loses ICU support.
+- Compress with UPX after the build (`upx --best your-app`) — typically halves the size, but adds startup decompression time and may trip antivirus.
+- Use a custom Node build with unused subsystems stripped — significant work, only worth it for very size-sensitive deployments.
+
+---
+
+## FAQ
+
+**Can I license a closed-source NodeShield-protected app to a customer that does not allow outbound network traffic?**
+Yes. The license verifier is purely offline — it just checks a signature against an embedded public key. There is no phone-home.
+
+**Can the customer give my binary to a third party?**
+They can copy the file, but it will not start without a valid license. Each license is signed with the customer name in the payload, so even if a license file leaks, your audit trail is unambiguous.
+
+**What happens at 23:59:59 on the expiry date?**
+The app keeps running (the check is only at startup). On the next restart, it refuses to start with `EXPIRED`. Some customers prefer this (no surprise mid-day outages); others want hard expiry. To implement hard expiry, set a `setInterval` in your bootstrap that re-checks the license every hour and exits if it has expired.
+
+**Can I issue a license that never expires?**
+Technically yes — set `--expires 9999-12-31`. Strongly recommended against. Expiry is your forcing function for staying in touch with the customer; perpetual licenses turn into perpetual support obligations.
+
+**Does NodeShield work with serverless / Lambda?**
+The binary will run on Lambda in a custom runtime, yes — but the cold-start cost of a 100 MB binary unpacking V8 bytecode is not great. Containers (Fargate, ECS, Cloud Run) are a much better fit.
+
+**Can I rotate the public key without rebuilding the binary?**
+No. The public key is embedded in the SEA blob at build time. A keypair rotation requires a new build.
+
+**Why Ed25519 specifically?**
+Compact (32-byte public key, 64-byte signature), fast verification (<1 ms on commodity hardware), no parameter choices (no curve to pick, no key size to argue about), and widely available in WASM via libsodium. Equivalent security to RSA-3072 in a fraction of the size.
+
+**My customer wants their binary signed by a real CA — can I do that?**
+Yes for Windows (`--sign` + Authenticode cert), yes for macOS (`--sign` + Developer ID), Linux uses GPG detached signatures rather than executable signing. See `scripts/sign-*.sh` for the env vars each hook expects.
+
+**What is the smallest valid project I can package?**
+
+```js
+// hello.js
+const { validateLicense } = require("@nodeshield/native-license");
+
+async function main() {
+  await validateLicense(process.env.LICENSE || "./license.json");
+  console.log("hello world");
+}
+main().catch(() => process.exit(1));
+```
+
+With `package.json` containing `{ "main": "hello.js", "dependencies": { "@nodeshield/native-license": "file:..." } }`. Builds to ~85 MB (the floor is the Node runtime).
