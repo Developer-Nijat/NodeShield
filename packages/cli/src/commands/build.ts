@@ -12,6 +12,18 @@ export interface BuildOptions {
   out?: string;
   entry?: string;
   obfuscation?: ObfuscationLevel;
+  // When true, the launcher index.js + package.json are NOT written. Used by
+  // `nodeshield package`, which only needs the .jsc and consumes it directly.
+  skipLauncher?: boolean;
+}
+
+export interface BuildResult {
+  projectDir: string;
+  outDir: string;
+  cacheDir: string;
+  jscPath: string;
+  appName: string;
+  launcherPath?: string;
 }
 
 function parseLevel(input: string | undefined): ObfuscationLevel {
@@ -42,7 +54,10 @@ export function registerBuildCommand(program: Command): void {
     });
 }
 
-export async function runBuild(projectDirInput: string, opts: BuildOptions): Promise<void> {
+export async function runBuild(
+  projectDirInput: string,
+  opts: BuildOptions,
+): Promise<BuildResult> {
   const projectDir = resolveProjectDir(projectDirInput);
   const pkg = readProjectPackageJson(projectDir);
 
@@ -89,16 +104,23 @@ export async function runBuild(projectDirInput: string, opts: BuildOptions): Pro
     outputJsc: jscPath,
   });
 
-  // Step 3: launcher
   const appName = pkg.name ? pkg.name.replace(/^@[^/]+\//, '') : 'app';
-  const launcher = writeLauncher({
-    outDir,
-    jscFileName: 'app.jsc',
-    appName,
-    appVersion: '0.0.0',
-  });
 
-  logger.info(`launcher:    ${launcher.launcherPath} (${launcher.launcherBytes} bytes)`);
+  // Step 3: launcher (skipped by `package`)
+  let launcherPath: string | undefined;
+  if (!opts.skipLauncher) {
+    const launcher = writeLauncher({
+      outDir,
+      jscFileName: 'app.jsc',
+      appName,
+      appVersion: '0.0.0',
+    });
+    launcherPath = launcher.launcherPath;
+    logger.info(`launcher:    ${launcher.launcherPath} (${launcher.launcherBytes} bytes)`);
+  }
+
   logger.info(`bytecode:    ${jscPath}`);
   logger.info('build complete');
+
+  return { projectDir, outDir, cacheDir, jscPath, appName, launcherPath };
 }

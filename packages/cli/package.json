@@ -20,7 +20,8 @@
     "bytenode": "^1.5.7",
     "commander": "^12.1.0",
     "esbuild": "^0.23.1",
-    "javascript-obfuscator": "^4.1.1"
+    "javascript-obfuscator": "^4.1.1",
+    "postject": "^1.0.0-alpha.6"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
