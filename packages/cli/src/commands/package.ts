@@ -4,9 +4,12 @@ import * as os from 'os';
 import { Command } from 'commander';
 import { logger } from '../utils/logger';
 import { cleanDir } from '../utils/paths';
+import { run } from '../utils/run';
 import { runBuild } from './build';
 import { packageSea } from '../pipeline/sea';
 import { ObfuscationLevel } from '../pipeline/obfuscate';
+import { PLATFORMS, TargetId, resolveTarget, isHostTarget } from '../pipeline/platforms';
+import { fetchNodeBinary } from '../pipeline/downloader';
 
 export interface PackageOptions {
   out?: string;
@@ -23,13 +26,17 @@ export function registerPackageCommand(program: Command): void {
     .argument('<project-dir>', 'Path to the project to protect')
     .option('-o, --out <dir>', 'Output directory', 'dist')
     .option('-n, --name <appname>', 'Executable name (without extension)')
-    .option('-t, --target <platform-arch>', 'Target platform (Phase 5+); defaults to host')
+    .option(
+      '-t, --target <platform-arch>',
+      'Target: host | linux-x64 | linux-arm64 | darwin-arm64 | win32-x64',
+      'host',
+    )
     .option(
       '--obfuscation <level>',
       'Obfuscation level: off, low, high',
       'high',
     )
-    .option('--sign', 'Run platform code-signing hook after build (Phase 5+)')
+    .option('--sign', 'Run platform code-signing hook after build')
     .action(async (projectDirInput: string, opts: PackageOptions) => {
       try {
         await runPackage(projectDirInput, opts);
@@ -65,22 +72,59 @@ If the license is missing, tampered with, or expired, the process logs a
 diagnostic to stderr and exits 1 without binding to a port.
 `;
 
+function repoRoot(): string {
+  // From dist/commands/package.js, walk up to monorepo root.
+  return path.resolve(__dirname, '..', '..', '..', '..');
+}
+
+function signHookScript(target: TargetId): string {
+  const root = repoRoot();
+  if (target.startsWith('darwin')) return path.join(root, 'scripts', 'sign-macos.sh');
+  if (target.startsWith('win32')) return path.join(root, 'scripts', 'sign-windows.sh');
+  return path.join(root, 'scripts', 'sign-linux.sh');
+}
+
+function runSignHook(target: TargetId, exePath: string): void {
+  const hook = signHookScript(target);
+  if (!fs.existsSync(hook)) {
+    logger.warn(`sign hook not found at ${hook} — skipping`);
+    return;
+  }
+  logger.info(`running sign hook: ${hook} ${exePath}`);
+  const result = run('bash', [hook, exePath], { stdio: 'inherit' });
+  if (result.status !== 0) {
+    throw new Error(`sign hook exited ${result.status}`);
+  }
+}
+
 export async function runPackage(
   projectDirInput: string,
   opts: PackageOptions,
 ): Promise<void> {
-  if (opts.target && opts.target !== 'host') {
-    logger.warn(`--target ${opts.target} is a Phase 5 feature; building for host only`);
-  }
-  if (opts.sign) {
-    logger.warn('--sign is a Phase 5 feature; ignored');
-  }
+  const target = resolveTarget(opts.target);
+  const spec = PLATFORMS[target];
 
   const outDir = path.resolve(opts.out ?? path.join(process.cwd(), 'release'));
   cleanDir(outDir);
 
-  // Build into a temp dir so the launcher index.js + package.json don't end up
-  // alongside the final executable.
+  // Resolve host node binary path. For host target, use the running Node.
+  // For cross-target builds, download (or reuse cached) target-specific Node.
+  let hostNode: string;
+  if (isHostTarget(target)) {
+    hostNode = process.execPath;
+    logger.info(`target ${target} (host) — using current node: ${hostNode}`);
+  } else {
+    const cacheRoot = path.join(repoRoot(), '.nodeshield-cache', 'node');
+    logger.info(`target ${target} — fetching node binary for cross-build`);
+    const fetched = await fetchNodeBinary({
+      version: process.version,
+      target,
+      cacheRoot,
+    });
+    hostNode = fetched.binPath;
+    logger.info(`cross-target node binary: ${hostNode} (${fetched.fromCache ? 'cached' : 'downloaded'})`);
+  }
+
   const tmpBuildOut = fs.mkdtempSync(path.join(os.tmpdir(), 'ns-pkg-build-'));
   try {
     const buildResult = await runBuild(projectDirInput, {
@@ -96,16 +140,21 @@ export async function runPackage(
       cacheDir: buildResult.cacheDir,
       outDir,
       appName,
+      hostNodeBinary: hostNode,
+      exeExt: spec.exeExt,
+      needsMachoSegment: spec.needsMachoSegment,
     });
 
-    // Customer README sits next to the binary. Per spec: only these two files
-    // leave our network.
     const exeName = path.basename(seaResult.exePath);
     fs.writeFileSync(
       path.join(outDir, 'README.txt'),
       CUSTOMER_README(appName, exeName),
       'utf8',
     );
+
+    if (opts.sign) {
+      runSignHook(target, seaResult.exePath);
+    }
 
     logger.info(`packaging complete: ${seaResult.exePath} (${seaResult.exeBytes} bytes)`);
   } finally {

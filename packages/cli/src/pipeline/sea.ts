@@ -55,6 +55,15 @@ export interface SeaPackageOptions {
   cacheDir: string;
   outDir: string;
   appName: string;
+  // Path to the Node binary to wrap. Defaults to process.execPath (host).
+  // For cross-target builds, the downloader provides the path to the
+  // already-extracted target Node.
+  hostNodeBinary?: string;
+  // Filename extension of the output executable, e.g. '.exe' on Windows.
+  // Defaults to '' on POSIX, '.exe' on Windows.
+  exeExt?: string;
+  // postject macOS Mach-O segment name flag. Only needed for darwin targets.
+  needsMachoSegment?: boolean;
 }
 
 export interface SeaPackageResult {
@@ -64,11 +73,15 @@ export interface SeaPackageResult {
   stubBundleBytes: number;
 }
 
-function getExeName(appName: string): string {
-  return process.platform === 'win32' ? `${appName}.exe` : appName;
+function getExeName(appName: string, ext: string): string {
+  return `${appName}${ext}`;
 }
 
-function postjectArgs(exePath: string, blobPath: string): string[] {
+function postjectArgs(
+  exePath: string,
+  blobPath: string,
+  needsMachoSegment: boolean,
+): string[] {
   const args = [
     exePath,
     'NODE_SEA_BLOB',
@@ -76,7 +89,7 @@ function postjectArgs(exePath: string, blobPath: string): string[] {
     '--sentinel-fuse',
     SEA_FUSE,
   ];
-  if (process.platform === 'darwin') {
+  if (needsMachoSegment) {
     args.push('--macho-segment-name', 'NODE_SEA');
   }
   return args;
@@ -149,24 +162,38 @@ export async function packageSea(opts: SeaPackageOptions): Promise<SeaPackageRes
   const blobBytes = fs.statSync(blobPath).size;
   logger.info(`sea blob: ${blobBytes} bytes`);
 
-  // 5. Copy the host node binary as the target executable.
-  const exeName = getExeName(opts.appName);
+  // 5. Copy the target node binary as the output executable.
+  const hostNode = opts.hostNodeBinary ?? process.execPath;
+  const exeExt =
+    opts.exeExt !== undefined
+      ? opts.exeExt
+      : process.platform === 'win32'
+        ? '.exe'
+        : '';
+  const exeName = getExeName(opts.appName, exeExt);
   const exePath = path.join(opts.outDir, exeName);
-  fs.copyFileSync(process.execPath, exePath);
-  if (process.platform !== 'win32') {
-    fs.chmodSync(exePath, 0o755);
+  fs.copyFileSync(hostNode, exePath);
+  if (!exeExt) {
+    try {
+      fs.chmodSync(exePath, 0o755);
+    } catch (_e) {
+      /* best-effort on Windows */
+    }
   }
-  logger.info(`copied node binary → ${exePath}`);
+  logger.info(`copied node binary from ${hostNode} → ${exePath}`);
 
-  // 6. Inject the blob with postject via its CLI (resolved through npm bin).
-  //
-  // postject is installed as a workspace dep; we invoke it via its npm-bin
-  // path rather than `npx` to keep this hermetic and avoid extra prompts.
+  // 6. Inject the blob with postject.
   const postjectBin = resolvePostjectBin();
-  logger.info(`postject: injecting blob via ${postjectBin}`);
-  const inject = run(process.execPath, [postjectBin, ...postjectArgs(exePath, blobPath)], {
-    cwd: opts.outDir,
-  });
+  const needsMachoSegment =
+    opts.needsMachoSegment !== undefined
+      ? opts.needsMachoSegment
+      : process.platform === 'darwin';
+  logger.info(`postject: injecting blob (macho-segment=${needsMachoSegment})`);
+  const inject = run(
+    process.execPath,
+    [postjectBin, ...postjectArgs(exePath, blobPath, needsMachoSegment)],
+    { cwd: opts.outDir },
+  );
   if (inject.status !== 0) {
     throw new Error(
       `postject failed (exit ${inject.status}):\n${inject.stderr || inject.stdout}`,

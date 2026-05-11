@@ -2,7 +2,7 @@
 
 **A code-protection pipeline for Node.js applications shipped to on-premises customer servers.**
 
-> Status: Phases 1–4 complete (Bundle + Bytecode + Obfuscation + SEA single executable + license-gated startup). Phase 5 will be added next.
+> Status: All five phases complete (Bundle + Bytecode + Obfuscation + SEA single executable + license-gated startup + multi-platform builds & signing hooks).
 
 ---
 
@@ -77,9 +77,12 @@ cd ./out && npm install && node index.js
 
 Runs the bundle → (obfuscate, Phase 2+) → bytecode pipeline. Produces `<out>/index.js` (tiny launcher), `<out>/app.jsc` (bytecode), and `<out>/package.json` with `bytenode` as the only runtime dep.
 
-### `nodeshield package <project-dir> [--out <dir>] [--name <appname>] [--target <platform-arch>] [--sign]`
+### `nodeshield package <project-dir> [--out <dir>] [--name <appname>] [--target <platform-arch>] [--obfuscation <level>] [--sign]`
 
-*(Phase 3+)* Wraps a built project into a single native executable via Node SEA.
+Wraps a built project into a single native executable via Node SEA.
+
+- `--target` defaults to `host` (current platform). Other valid targets: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `win32-x64`, `win32-arm64`. Cross-target builds download the matching upstream Node release into `.nodeshield-cache/node/<version>-<target>/` and reuse it on subsequent runs. The target's Node version always matches the host's, because the SEA blob is V8-version-specific.
+- `--sign` runs the matching script under `scripts/` (`sign-macos.sh` / `sign-windows.sh` / `sign-linux.sh`). Each script checks the relevant env vars (`NODESHIELD_MACOS_IDENTITY`, `NODESHIELD_WIN_CERT`/`NODESHIELD_WIN_PASS`, or `NODESHIELD_GPG_KEY`) and either signs the binary or prints `SKIP: no signing cert configured` and exits 0, so the build still succeeds in dev environments without real certificates.
 
 ### `nodeshield license init`
 
@@ -99,7 +102,7 @@ Runs the bundle → (obfuscate, Phase 2+) → bytecode pipeline. Produces `<out>
 | 2 | Obfuscation pass (`--obfuscation=off\|low\|high`) | ✅ |
 | 3 | SEA single executable (`nodeshield package`) | ✅ |
 | 4 | Ed25519 license validation (WASM via libsodium) | ✅ |
-| 5 | Multi-platform builds + signing hooks | ⏳ |
+| 5 | Multi-platform builds (`--target`) + signing hooks (`--sign`) | ✅ |
 
 ---
 
@@ -129,7 +132,8 @@ nodeshield/
   - `selfDefending: true` — its beautification detector trips when `bytenode` re-serialises the JS to V8 bytecode, hanging the process at startup.
   - `transformObjectKeys: true` — produces `TypeError: Cannot set properties of undefined` inside Express internals at runtime.
   Both deviations are documented inline in `packages/cli/src/pipeline/obfuscate.ts`. The remaining layers (controlFlowFlattening, deadCodeInjection, stringArray + RC4, hex identifiers, bytecode wrapping, SEA in Phase 3+) provide defense in depth without them.
-- **Cross-compilation in Phase 5** depends on having the target-platform Node binaries downloadable and the native addon prebuilt for the target. If a target's prebuilt isn't available, the script will note and skip rather than fail.
+- **Cross-target builds need network access to `nodejs.org/dist`**. The downloader caches per-target binaries in `.nodeshield-cache/node/<version>-<target>/`, so subsequent builds are offline-capable. The Phase 5 test script falls back to a clear skip message if the download isn't reachable rather than hard-failing. Note: the WASM-based Phase 4 approach means there's no native addon to prebuild per target — one source tree builds for every target.
+- **`tar` on Git Bash + Windows paths** required a small fix in the downloader: tar interprets `D:\foo` as `host:path` (rsh-style), so the extractor `cd`s into the archive's directory and feeds tar only the basename. System tar on Win10+, macOS, and Linux all handle tar.gz and zip via `-xf` autodetection after that.
 - **Production private-key handling is out of scope** for this repo. Treat `keys/private.pem` as dev-only and use an HSM or KMS in production.
 
 ---
