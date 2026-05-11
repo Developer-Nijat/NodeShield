@@ -48,3 +48,6 @@ packages/sample-app/dist/
 # Logs
 *.log
 logs/
+
+PROJECT.md
+STORAGE.md
