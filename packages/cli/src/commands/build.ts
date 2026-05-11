@@ -4,13 +4,20 @@ import { Command } from 'commander';
 import { logger } from '../utils/logger';
 import { resolveProjectDir, readProjectPackageJson, cleanDir, ensureDir } from '../utils/paths';
 import { bundle } from '../pipeline/bundle';
+import { obfuscate, ObfuscationLevel } from '../pipeline/obfuscate';
 import { compileBytecode } from '../pipeline/bytecode';
 import { writeLauncher } from '../pipeline/launcher';
 
 export interface BuildOptions {
   out?: string;
   entry?: string;
-  obfuscation?: 'off' | 'low' | 'high';
+  obfuscation?: ObfuscationLevel;
+}
+
+function parseLevel(input: string | undefined): ObfuscationLevel {
+  const v = (input ?? 'high').toLowerCase();
+  if (v === 'off' || v === 'low' || v === 'high') return v;
+  throw new Error(`Invalid --obfuscation value: ${input} (expected off|low|high)`);
 }
 
 export function registerBuildCommand(program: Command): void {
@@ -22,8 +29,8 @@ export function registerBuildCommand(program: Command): void {
     .option('-e, --entry <file>', 'Override entry file (defaults to package.json main)')
     .option(
       '--obfuscation <level>',
-      'Obfuscation level: off, low, high (Phase 2+)',
-      'off',
+      'Obfuscation level: off, low, high',
+      'high',
     )
     .action(async (projectDirInput: string, opts: BuildOptions) => {
       try {
@@ -51,10 +58,12 @@ export async function runBuild(projectDirInput: string, opts: BuildOptions): Pro
   const cacheDir = path.join(projectDir, '.nodeshield-cache');
   ensureDir(cacheDir);
 
-  logger.info(`project:   ${projectDir}`);
-  logger.info(`entry:     ${entryAbs}`);
-  logger.info(`out:       ${outDir}`);
-  logger.info(`obfuscation: ${opts.obfuscation ?? 'off'}`);
+  const level = parseLevel(opts.obfuscation);
+
+  logger.info(`project:     ${projectDir}`);
+  logger.info(`entry:       ${entryAbs}`);
+  logger.info(`out:         ${outDir}`);
+  logger.info(`obfuscation: ${level}`);
 
   // Step 1: bundle
   const bundlePath = path.join(cacheDir, 'bundle.js');
@@ -64,8 +73,14 @@ export async function runBuild(projectDirInput: string, opts: BuildOptions): Pro
     outFile: bundlePath,
   });
 
-  // Phase 2 will insert obfuscation here. For Phase 1, we pass bundle straight to bytecode.
-  const inputForBytecode = bundlePath;
+  // Step 1.5: obfuscate. Write to .nodeshield-cache so dev can inspect.
+  const obfPath = path.join(cacheDir, 'bundle.obf.js');
+  await obfuscate({
+    inputJs: bundlePath,
+    outputJs: obfPath,
+    level,
+  });
+  const inputForBytecode = obfPath;
 
   // Step 2: bytecode
   const jscPath = path.join(outDir, 'app.jsc');

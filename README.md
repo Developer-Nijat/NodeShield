@@ -2,7 +2,7 @@
 
 **A code-protection pipeline for Node.js applications shipped to on-premises customer servers.**
 
-> Status: Phase 1 (Bundle + V8 Bytecode) complete. Phases 2–5 will be added incrementally.
+> Status: Phases 1–2 complete (Bundle + V8 Bytecode + Obfuscation). Phases 3–5 will be added incrementally.
 
 ---
 
@@ -96,7 +96,7 @@ Runs the bundle → (obfuscate, Phase 2+) → bytecode pipeline. Produces `<out>
 | Phase | What it adds | Status |
 |-------|--------------|--------|
 | 1 | Bundle + V8 bytecode | ✅ |
-| 2 | Obfuscation pass | ⏳ |
+| 2 | Obfuscation pass (`--obfuscation=off\|low\|high`) | ✅ |
 | 3 | SEA single executable | ⏳ |
 | 4 | Native C++ license addon | ⏳ |
 | 5 | Multi-platform builds + signing hooks | ⏳ |
@@ -120,7 +120,12 @@ nodeshield/
 ## Known limitations
 
 - **Test scripts are bash**: on Windows, run them via WSL or Git Bash. The CLI itself is cross-platform.
-- **V8 bytecode preserves string constants.** `bytenode` removes the JS source structure (function bodies, variable names, control flow), but **string literals from the source survive in V8's constant pool**. A grep over a `.jsc` for `"/health"`, `"x-powered-by"`, or `"Hello, "` will still hit. This is by design — the bytecode interpreter needs those constants at runtime. **Phase 2's obfuscation pass eliminates the leak** by replacing the literals with an indexed, RC4-encoded string array before bytecode compilation. The Phase 1 test script reports these leaks as informational only and the Phase 2 test promotes them to hard failures.
+- **V8 bytecode preserves string constants** (Phase 1 only). `bytenode` removes the JS source structure (function bodies, variable names, control flow), but **string literals from the source survive in V8's constant pool**. A grep over a Phase 1 `.jsc` for `"/health"`, `"x-powered-by"`, or `"Hello, "` will hit. **Phase 2's obfuscation pass eliminates this** by replacing user-source literals with an indexed, RC4-encoded string array before bytecode compilation. As of Phase 2, all 14 sample-app source strings the test probes for return zero hits.
+- **Library debug strings still leak after Phase 2.** Express's internal `debug('express:router')` calls and `mime-db`'s `"application/express"` MIME entry survive obfuscation because they live inside the express package and the obfuscator doesn't always encode short third-party strings. This is library noise, not user IP — Phase 2's test reports them informationally rather than failing.
+- **Spec deviations made for working code.** Two settings from the spec's high preset had to be turned off:
+  - `selfDefending: true` — its beautification detector trips when `bytenode` re-serialises the JS to V8 bytecode, hanging the process at startup.
+  - `transformObjectKeys: true` — produces `TypeError: Cannot set properties of undefined` inside Express internals at runtime.
+  Both deviations are documented inline in `packages/cli/src/pipeline/obfuscate.ts`. The remaining layers (controlFlowFlattening, deadCodeInjection, stringArray + RC4, hex identifiers, bytecode wrapping, SEA in Phase 3+) provide defense in depth without them.
 - **Cross-compilation in Phase 5** depends on having the target-platform Node binaries downloadable and the native addon prebuilt for the target. If a target's prebuilt isn't available, the script will note and skip rather than fail.
 - **Production private-key handling is out of scope** for this repo. Treat `keys/private.pem` as dev-only and use an HSM or KMS in production.
 
